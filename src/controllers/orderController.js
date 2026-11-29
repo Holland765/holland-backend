@@ -1,5 +1,5 @@
 import crypto from "crypto";
-import nodemailer from "nodemailer";
+import { Resend } from "resend";
 import db from "../db.js";
 
 const normalizeOrder = (row) => {
@@ -11,6 +11,7 @@ const normalizeOrder = (row) => {
   customerUsername: row.customer_username,
   customerPhone: row.customer_phone,
   customerAddress: row.customer_address,
+  createdAt: row.created_at,
   date: createdAt.toLocaleDateString("en-GB"),
   time: createdAt.toLocaleTimeString([], {
     hour: "2-digit",
@@ -40,63 +41,65 @@ const orderSelect = `
 `;
 
 const sendOrderNotificationEmail = async (orderData) => {
-  const { SMTP_HOST, SMTP_USER, SMTP_PASSWORD, SMTP_FROM, ADMIN_EMAIL, FRONTEND_URL } = process.env;
-  if (!SMTP_HOST || !SMTP_USER || !SMTP_PASSWORD || !SMTP_FROM) {
+  const { RESEND_API_KEY, RESEND_FROM, FRONTEND_URL } = process.env;
+
+  if (!RESEND_API_KEY || !RESEND_FROM) {
+    console.warn("Order email skipped: Resend configuration is incomplete.");
     return;
   }
 
-  const recipients = (ADMIN_EMAIL || "abdullhamidkhamis765@gmail.com")
-    .split(",")
-    .map((email) => email.trim())
-    .filter(Boolean);
+  const [admins] = await db.query(
+    "SELECT email FROM users WHERE role = 'admin' AND email IS NOT NULL AND email <> ''"
+  );
+
+  const recipients = admins.map((admin) => admin.email.trim()).filter(Boolean);
 
   if (recipients.length === 0) {
+    console.warn("Order email skipped: No Admin email addresses found.");
     return;
   }
 
   const itemList = Array.isArray(orderData.items)
-    ? orderData.items
-        .map((item) => `- ${item.name} x${item.quantity} (${Number(item.price).toLocaleString("en-US")} TZS)`)
-        .join("\n")
+    ? orderData.items.map((item) =>
+        `- ${item.name} x${item.quantity} (${Number(item.price).toLocaleString("en-US")} TZS)`
+      ).join("\n")
     : "- No item details";
+
+  const escapeHtml = (value) =>
+    String(value ?? "").replace(/[&<>"']/g, (char) => ({
+      "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+    })[char]);
 
   const orderUrl = new URL(FRONTEND_URL || "http://localhost:5173");
   orderUrl.searchParams.set("orderCode", orderData.orderCode);
 
-  const transporter = nodemailer.createTransport({
-    host: SMTP_HOST,
-    port: Number(process.env.SMTP_PORT || 587),
-    secure: Number(process.env.SMTP_PORT) === 465,
-    auth: { user: SMTP_USER, pass: SMTP_PASSWORD },
-  });
-
-  await transporter.sendMail({
-    from: SMTP_FROM,
+  const resend = new Resend(RESEND_API_KEY);
+  const { data, error } = await resend.emails.send({
+    from: RESEND_FROM,
     to: recipients,
     subject: `New Holland Restaurant order: ${orderData.orderCode}`,
-    text: `New order received on Holland Restaurant.\n\nCustomer: ${orderData.customerName}\nPhone: ${orderData.customerPhone}\nAddress: ${orderData.customerAddress}\nPayment: ${orderData.paymentMethod} (${orderData.paymentStatus})\nTotal: ${Number(orderData.total).toLocaleString("en-US")} TZS\n\nOrder items:\n${itemList}\n\nOpen the system here: ${orderUrl.toString()}\n\nReview the order before approving or assigning delivery.`,
+    text: `New order received.\nOrder: ${orderData.orderCode}\nCustomer: ${orderData.customerName}\nPhone: ${orderData.customerPhone}\nAddress: ${orderData.customerAddress}\nPayment: ${orderData.paymentMethod} (${orderData.paymentStatus})\nTotal: ${Number(orderData.total).toLocaleString("en-US")} TZS\n\nItems:\n${itemList}\n\nReview: ${orderUrl.toString()}`,
     html: `
-      <div style="font-family: Arial, sans-serif; color: #1f2937; line-height: 1.6;">
-        <h2 style="margin-bottom: 8px;">New Holland Restaurant order</h2>
-        <p><strong>Order code:</strong> ${orderData.orderCode}</p>
-        <p><strong>Customer:</strong> ${orderData.customerName}</p>
-        <p><strong>Phone:</strong> ${orderData.customerPhone}</p>
-        <p><strong>Address:</strong> ${orderData.customerAddress || "Not provided"}</p>
-        <p><strong>Payment:</strong> ${orderData.paymentMethod} (${orderData.paymentStatus})</p>
+      <div style="font-family:Arial,sans-serif;line-height:1.6;color:#1f2937">
+        <h2>New Holland Restaurant order</h2>
+        <p><strong>Order:</strong> ${escapeHtml(orderData.orderCode)}</p>
+        <p><strong>Customer:</strong> ${escapeHtml(orderData.customerName)}</p>
+        <p><strong>Phone:</strong> ${escapeHtml(orderData.customerPhone)}</p>
+        <p><strong>Address:</strong> ${escapeHtml(orderData.customerAddress || "Not provided")}</p>
+        <p><strong>Payment:</strong> ${escapeHtml(orderData.paymentMethod)} (${escapeHtml(orderData.paymentStatus)})</p>
         <p><strong>Total:</strong> ${Number(orderData.total).toLocaleString("en-US")} TZS</p>
         <p><strong>Items:</strong></p>
-        <ul>
-          ${Array.isArray(orderData.items)
-            ? orderData.items
-                .map((item) => `<li>${item.name} x${item.quantity} (${Number(item.price).toLocaleString("en-US")} TZS)</li>`)
-                .join("")
-            : "<li>No item details</li>"}
-        </ul>
-        <p><strong>Special notes:</strong> ${orderData.specialNotes || "None"}</p>
-        <p><a href="${orderUrl.toString()}" style="display: inline-block; background: #111827; color: white; padding: 10px 16px; border-radius: 8px; text-decoration: none; margin-top: 12px;">Open system and review order</a></p>
+        <ul>${Array.isArray(orderData.items) ? orderData.items.map((item) =>
+          `<li>${escapeHtml(item.name)} x${escapeHtml(item.quantity)} (${Number(item.price).toLocaleString("en-US")} TZS)</li>`
+        ).join("") : "<li>No item details</li>"}</ul>
+        <p><strong>Special notes:</strong> ${escapeHtml(orderData.specialNotes || "None")}</p>
+        <p><a href="${escapeHtml(orderUrl.toString())}">Open system and review order</a></p>
       </div>
     `,
   });
+
+  if (error) throw new Error(error.message);
+  console.log("New order email sent to Admin recipients:", data?.id);
 };
 
 export const getOrders = async (req, res) => {
@@ -453,15 +456,45 @@ export const assignOrder = async (req, res) => {
       return res.status(409).json({ message: "Thibitisha malipo kabla ya kugawa oda" });
     }
 
-    const [staff] = await db.query("SELECT id FROM users WHERE id = ? AND role = 'delivery'", [staffId]);
+    const [staff] = await db.query(
+      "SELECT id, full_name, email FROM users WHERE id = ? AND role = 'delivery'",
+      [staffId]
+    );
     if (staff.length === 0) return res.status(404).json({ message: "Delivery staff hajapatikana" });
 
     await db.query(
       "UPDATE orders SET assigned_to = ?, status = 'Out for Delivery' WHERE id = ?",
       [staffId, orders[0].id]
     );
+
     const [updated] = await db.query(`${orderSelect} WHERE o.id = ?`, [orders[0].id]);
-    res.json(normalizeOrder(updated[0]));
+    const assignedOrder = normalizeOrder(updated[0]);
+
+    try {
+      const { RESEND_API_KEY, RESEND_FROM, FRONTEND_URL } = process.env;
+
+      if (RESEND_API_KEY && RESEND_FROM && staff[0].email) {
+        const resend = new Resend(RESEND_API_KEY);
+        const orderUrl = new URL(FRONTEND_URL || "http://localhost:5173");
+        orderUrl.searchParams.set("orderCode", assignedOrder.id);
+
+        const { data, error } = await resend.emails.send({
+          from: RESEND_FROM,
+          to: [staff[0].email],
+          subject: `New delivery assignment: ${assignedOrder.id}`,
+          text: `Hello ${staff[0].full_name},\\n\\nAn order has been assigned to you.\\nOrder: ${assignedOrder.id}\\nCustomer: ${assignedOrder.customerName}\\nPhone: ${assignedOrder.customerPhone}\\nAddress: ${assignedOrder.customerAddress}\\nTotal: ${assignedOrder.total} TZS\\n\\nOpen the system: ${orderUrl.toString()}`,
+        });
+
+        if (error) throw new Error(error.message);
+        console.log("Delivery assignment email sent:", data?.id);
+      } else {
+        console.warn("Delivery email skipped: Resend configuration or staff email is missing.");
+      }
+    } catch (emailError) {
+      console.error("Error sending delivery assignment email:", emailError.message);
+    }
+
+    return res.json(assignedOrder);
   } catch (error) {
     console.error("Error assigning order:", error.message);
     res.status(500).json({ message: "Imeshindikana kumpa oda delivery staff" });

@@ -1,2 +1,11 @@
 .env
 node_modules/
+
+# Environment and database secrets
+.env*
+!.env.example
+ca.pem
+
+# Local backups
+*.bak
+*.backup

@@ -3,6 +3,7 @@ import cors from "cors";
 import db from "./db.js";
 import bcrypt from "bcrypt";
 import crypto from "crypto";
+import { Resend } from "resend";
 import nodemailer from "nodemailer";
 import orderRoutes from "./routes/orderRoutes.js";
 import { seedMenu } from "./data/seedMenu.js";
@@ -30,26 +31,229 @@ const signToken = (payload) => {
   return `${body}.${signature}`;
 };
 const verifyToken = (token) => {
-  const [body, signature] = token.split(".");
-  if (!body || !signature) return null;
-  const expected = crypto.createHmac("sha256", tokenSecret).update(body).digest("base64url");
-  if (!crypto.timingSafeEqual(Buffer.from(signature), Buffer.from(expected))) return null;
-  const payload = JSON.parse(Buffer.from(body, "base64url").toString());
-  return payload.exp > Date.now() ? payload : null;
-};
-const requireRole = (...roles) => (req, res, next) => {
-  const token = req.headers.authorization?.replace(/^Bearer\s+/i, "");
   try {
-    const user = token ? verifyToken(token) : null;
-    if (!user || !roles.includes(user.role)) {
-      return res.status(403).json({ message: "Huruhusiwi kufanya kitendo hiki" });
+    const [body, signature] = token.split(".");
+    if (!body || !signature) return null;
+
+    const expected = crypto
+      .createHmac("sha256", tokenSecret)
+      .update(body)
+      .digest("base64url");
+
+    const actualBuffer = Buffer.from(signature);
+    const expectedBuffer = Buffer.from(expected);
+
+    if (
+      actualBuffer.length !== expectedBuffer.length ||
+      !crypto.timingSafeEqual(actualBuffer, expectedBuffer)
+    ) {
+      return null;
     }
-    req.user = user;
-    next();
+
+    const payload = JSON.parse(Buffer.from(body, "base64url").toString());
+    return payload.exp > Date.now() ? payload : null;
   } catch {
-    res.status(401).json({ message: "Kikao cha kuingia kimeisha au si sahihi" });
+    return null;
   }
 };
+
+
+const resend = process.env.RESEND_API_KEY
+  ? new Resend(process.env.RESEND_API_KEY)
+  : null;
+
+const maskEmail = (email) => {
+  const [name, domain] = email.split("@");
+  return `${name.slice(0, 1)}***@${domain}`;
+};
+
+const reserveAdminOtpSend = async (userId) => {
+  const connection = await db.getConnection();
+  let transactionOpen = false;
+
+  try {
+    await connection.beginTransaction();
+    transactionOpen = true;
+
+    const [insertResult] = await connection.query(
+      `INSERT IGNORE INTO admin_login_otp_limits
+        (user_id, window_started_at, last_sent_at, send_count)
+       VALUES (?, UTC_TIMESTAMP(), UTC_TIMESTAMP(), 1)`,
+      [userId]
+    );
+
+    // First OTP: allow immediately.
+    if (insertResult.affectedRows === 1) {
+      await connection.commit();
+      transactionOpen = false;
+      return;
+    }
+
+    const [rows] = await connection.query(
+      `SELECT send_count,
+              TIMESTAMPDIFF(SECOND, window_started_at, UTC_TIMESTAMP()) AS window_age,
+              TIMESTAMPDIFF(SECOND, last_sent_at, UTC_TIMESTAMP()) AS seconds_since_last
+       FROM admin_login_otp_limits
+       WHERE user_id = ?
+       FOR UPDATE`,
+      [userId]
+    );
+
+    const limit = rows[0];
+
+    if (!limit) {
+      throw new Error("OTP_LIMIT_STATE_MISSING");
+    }
+
+    if (Number(limit.window_age) >= 900) {
+      await connection.query(
+        `UPDATE admin_login_otp_limits
+         SET window_started_at = UTC_TIMESTAMP(),
+             last_sent_at = UTC_TIMESTAMP(),
+             send_count = 1
+         WHERE user_id = ?`,
+        [userId]
+      );
+    } else {
+      if (Number(limit.seconds_since_last) < 30) {
+        throw new Error("OTP_COOLDOWN");
+      }
+
+      if (Number(limit.send_count) >= 4) {
+        throw new Error("OTP_LIMIT_REACHED");
+      }
+
+      await connection.query(
+        `UPDATE admin_login_otp_limits
+         SET last_sent_at = UTC_TIMESTAMP(),
+             send_count = send_count + 1
+         WHERE user_id = ?`,
+        [userId]
+      );
+    }
+
+    await connection.commit();
+    transactionOpen = false;
+  } catch (error) {
+    if (transactionOpen) await connection.rollback();
+    throw error;
+  } finally {
+    connection.release();
+  }
+};
+
+const sendAdminLoginOtp = async (user) => {
+  if (!resend || !process.env.RESEND_FROM) {
+    throw new Error("Admin login email is not configured");
+  }
+
+  // Enforce cooldown and send limits before generating a new code.
+  await reserveAdminOtpSend(user.id);
+
+  const challengeId = crypto.randomUUID();
+  const otp = crypto.randomInt(0, 1000000).toString().padStart(6, "0");
+  const otpHash = crypto
+    .createHash("sha256")
+    .update(`${challengeId}:${otp}`)
+    .digest("hex");
+
+  await db.query(
+    "UPDATE admin_login_otps SET consumed_at = UTC_TIMESTAMP() WHERE user_id = ? AND consumed_at IS NULL",
+    [user.id]
+  );
+
+  await db.query(
+    `INSERT INTO admin_login_otps
+      (challenge_id, user_id, otp_hash, expires_at, attempts)
+     VALUES (?, ?, ?, DATE_ADD(UTC_TIMESTAMP(), INTERVAL 5 MINUTE), 0)`,
+    [challengeId, user.id, otpHash]
+  );
+
+  try {
+    const result = await resend.emails.send({
+      from: process.env.RESEND_FROM,
+      to: user.email,
+      subject: "Holland Restaurant - Admin Login Verification",
+      html: `
+        <div style="font-family:Arial,sans-serif;max-width:520px;margin:auto;padding:28px;background:#0f172a;color:#fff;border-radius:16px">
+          <h2 style="color:#60a5fa">Admin Login Verification</h2>
+          <p>Hello ${String(user.full_name || "Admin").replace(/[&<>"']/g, "")},</p>
+          <p>Your Holland Restaurant verification code is:</p>
+          <div style="font-size:34px;font-weight:bold;letter-spacing:10px;text-align:center;padding:20px;background:#1e293b;border-radius:12px;color:#93c5fd">${otp}</div>
+          <p>This code expires in <strong>5 minutes</strong>.</p>
+          <p>If you did not request this code, you can ignore this email.</p>
+        </div>
+      `
+    });
+
+    if (result?.error) {
+      throw new Error(result.error.message || "Email delivery failed");
+    }
+  } catch (error) {
+    await db.query(
+      "DELETE FROM admin_login_otps WHERE challenge_id = ?",
+      [challengeId]
+    );
+    throw error;
+  }
+
+  return {
+    challengeId,
+    emailHint: maskEmail(user.email)
+  };
+};
+
+const requireRole = (...roles) => async (req, res, next) => {
+  const token = req.headers.authorization?.replace(/^Bearer\s+/i, "");
+
+  try {
+    const payload = token ? verifyToken(token) : null;
+
+    if (!payload || !payload.id) {
+      return res.status(401).json({
+        message: "Kikao cha kuingia kimeisha au si sahihi",
+      });
+    }
+
+    const [users] = await db.query(
+      "SELECT id, full_name, email, role, is_owner, is_active FROM users WHERE id = ? LIMIT 1",
+      [payload.id]
+    );
+
+    const user = users[0];
+
+    if (!user || !roles.includes(user.role)) {
+      return res.status(403).json({
+        message: "Huruhusiwi kufanya kitendo hiki",
+      });
+    }
+
+    if (user.role === "admin" && Number(user.is_active) !== 1) {
+      return res.status(403).json({
+        message: "Akaunti yako ya Admin imesimamishwa. Wasiliana na Owner Admin.",
+      });
+    }
+
+    req.user = user;
+    return next();
+  } catch (error) {
+    console.error("Authorization error:", error.message);
+    return res.status(401).json({
+      message: "Kikao cha kuingia kimeisha au si sahihi",
+    });
+  }
+};
+
+const requireOwner = (req, res, next) => {
+  if (req.user?.role !== "admin" || Number(req.user?.is_owner) !== 1) {
+    return res.status(403).json({
+      message: "Kitendo hiki kinaruhusiwa kwa Owner Admin pekee",
+    });
+  }
+
+  return next();
+};
+
 
 const hasColumn = async (table, column) => {
   const [rows] = await db.query(
@@ -70,6 +274,22 @@ const ensureSchema = async () => {
   if (!(await hasColumn("users", "avatar"))) {
     await db.query("ALTER TABLE users ADD COLUMN avatar MEDIUMTEXT NULL AFTER address");
   }
+
+  if (!(await hasColumn("users", "is_owner"))) {
+    await db.query(
+      "ALTER TABLE users ADD COLUMN is_owner TINYINT(1) NOT NULL DEFAULT 0"
+    );
+  }
+  if (!(await hasColumn("users", "is_active"))) {
+    await db.query(
+      "ALTER TABLE users ADD COLUMN is_active TINYINT(1) NOT NULL DEFAULT 1"
+    );
+  }
+  if (!(await hasColumn("users", "is_deleted"))) {
+    await db.query(
+      "ALTER TABLE users ADD COLUMN is_deleted TINYINT(1) NOT NULL DEFAULT 0"
+    );
+  }
   await db.query(`
     CREATE TABLE IF NOT EXISTS password_reset_tokens (
       token_hash CHAR(64) NOT NULL PRIMARY KEY,
@@ -78,6 +298,27 @@ const ensureSchema = async () => {
       created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
       INDEX idx_password_reset_user (user_id),
       INDEX idx_password_reset_expiry (expires_at)
+    )
+  `);
+  await db.query(`
+    CREATE TABLE IF NOT EXISTS admin_login_otps (
+      challenge_id CHAR(36) NOT NULL PRIMARY KEY,
+      user_id BIGINT UNSIGNED NOT NULL,
+      otp_hash CHAR(64) NOT NULL,
+      expires_at DATETIME NOT NULL,
+      attempts TINYINT UNSIGNED NOT NULL DEFAULT 0,
+      consumed_at DATETIME NULL,
+      created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      INDEX idx_admin_otp_user (user_id),
+      INDEX idx_admin_otp_expiry (expires_at)
+    )
+  `);
+  await db.query(`
+    CREATE TABLE IF NOT EXISTS admin_login_otp_limits (
+      user_id BIGINT UNSIGNED NOT NULL PRIMARY KEY,
+      window_started_at DATETIME NOT NULL,
+      last_sent_at DATETIME NOT NULL,
+      send_count TINYINT UNSIGNED NOT NULL DEFAULT 1
     )
   `);
   if (!(await hasColumn("products", "prep_time"))) {
@@ -145,29 +386,6 @@ const ensureSchema = async () => {
     await db.query("ALTER TABLE orders ADD UNIQUE INDEX uq_orders_payment_reference (payment_reference)");
   }
 
-  const demoUsers = [
-  [
-    "Abdullhamid Khamis Abdalla",
-    "abdullhamidkhamis765@gmail.com",
-    "+255657281070",
-    "Holland Restaurant",
-    "admin",
-    "Holland@26"
-  ],
-];
-
-  for (const [fullName, email, phone, address, role, password] of demoUsers) {
-    const [existing] = await db.query("SELECT id FROM users WHERE email = ?", [email]);
-    if (existing.length === 0) {
-      await db.query(
-        `INSERT INTO users (full_name, email, phone, address, password, role)
-         VALUES (?, ?, ?, ?, ?, ?)`,
-        [fullName, email, phone, address, await bcrypt.hash(password, 10), role]
-      );
-    } else {
-      await db.query("UPDATE users SET phone = COALESCE(phone, ?), address = COALESCE(address, ?) WHERE email = ?", [phone, address, email]);
-    }
-  }
 };
 
 db.getConnection()
@@ -219,6 +437,182 @@ app.put("/api/profile/avatar", requireRole("customer", "admin", "delivery"), asy
   } catch (error) {
     console.error("Error saving profile avatar:", error.message);
     res.status(500).json({ message: "Imeshindikana kuhifadhi picha ya wasifu" });
+  }
+});
+
+
+// OWNER ONLY: Create a regular Admin account
+app.post("/api/admins", requireRole("admin"), requireOwner, async (req, res) => {
+  try {
+    const { full_name, email, password, phone = null, address = null } = req.body;
+
+    if (
+      typeof full_name !== "string" ||
+      !full_name.trim() ||
+      typeof email !== "string" ||
+      !email.trim() ||
+      typeof password !== "string" ||
+      !password
+    ) {
+      return res.status(400).json({
+        message: "Jina, email na password vinahitajika"
+      });
+    }
+
+    const cleanEmail = email.trim().toLowerCase();
+
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      return res.status(400).json({ message: "Email si sahihi" });
+    }
+
+    if (!isStrongPassword(password)) {
+      return res.status(400).json({
+        message: passwordRequirementsMessage
+      });
+    }
+
+    const hashedPassword = await bcrypt.hash(password, 12);
+
+    const [result] = await db.query(
+      `INSERT INTO users
+       (full_name, email, phone, address, password, role, is_owner)
+       VALUES (?, ?, ?, ?, ?, 'admin', 0)`,
+      [full_name.trim(), cleanEmail, phone, address, hashedPassword]
+    );
+
+    return res.status(201).json({
+      message: "Admin account created successfully",
+      admin: {
+        id: result.insertId,
+        full_name: full_name.trim(),
+        email: cleanEmail,
+        role: "admin",
+        is_owner: 0
+      }
+    });
+  } catch (error) {
+    console.error("Error creating Admin:", error.message);
+
+    if (error.code === "ER_DUP_ENTRY") {
+      return res.status(409).json({
+        message: "Email hii tayari imesajiliwa"
+      });
+    }
+
+    return res.status(500).json({
+      message: "Imeshindikana kutengeneza akaunti ya Admin"
+    });
+  }
+});
+
+// OWNER ONLY: List Admin accounts
+app.get("/api/admins", requireRole("admin"), requireOwner, async (req, res) => {
+  try {
+    const [admins] = await db.query(
+      `SELECT id, full_name, email, phone, role, is_owner, is_active, is_deleted, created_at
+       FROM users
+       WHERE role = 'admin'
+       ORDER BY is_owner DESC, created_at DESC`
+    );
+
+    return res.json(admins);
+  } catch (error) {
+    console.error("Error fetching Admin accounts:", error.message);
+    return res.status(500).json({
+      message: "Imeshindikana kupata orodha ya Admin"
+    });
+  }
+});
+
+
+// OWNER ONLY: Suspend another Admin
+app.put("/api/admins/:id/suspend", requireRole("admin"), requireOwner, async (req, res) => {
+  try {
+    const targetId = Number(req.params.id);
+
+    if (!Number.isSafeInteger(targetId) || targetId <= 0 || targetId === Number(req.user.id)) {
+      return res.status(400).json({ message: "Admin ID si sahihi au huwezi kujisimamisha." });
+    }
+
+    const [result] = await db.query(
+      `UPDATE users
+       SET is_active = 0
+       WHERE id = ? AND role = 'admin' AND is_owner = 0 AND is_deleted = 0`,
+      [targetId]
+    );
+
+    if (!result.affectedRows) {
+      return res.status(404).json({ message: "Admin hajapatikana au hawezi kusimamishwa." });
+    }
+
+    await db.query(
+      "UPDATE admin_login_otps SET consumed_at = UTC_TIMESTAMP() WHERE user_id = ? AND consumed_at IS NULL",
+      [targetId]
+    );
+
+    return res.json({ message: "Admin amesimamishwa kikamilifu." });
+  } catch (error) {
+    console.error("Suspend Admin error:", error.message);
+    return res.status(500).json({ message: "Imeshindikana kusimamisha Admin." });
+  }
+});
+
+// OWNER ONLY: Reactivate another Admin
+app.put("/api/admins/:id/activate", requireRole("admin"), requireOwner, async (req, res) => {
+  try {
+    const targetId = Number(req.params.id);
+
+    if (!Number.isSafeInteger(targetId) || targetId <= 0 || targetId === Number(req.user.id)) {
+      return res.status(400).json({ message: "Admin ID si sahihi." });
+    }
+
+    const [result] = await db.query(
+      `UPDATE users
+       SET is_active = 1
+       WHERE id = ? AND role = 'admin' AND is_owner = 0 AND is_deleted = 0`,
+      [targetId]
+    );
+
+    if (!result.affectedRows) {
+      return res.status(404).json({ message: "Admin hajapatikana au amefutwa." });
+    }
+
+    return res.json({ message: "Admin amerejeshwa kikamilifu." });
+  } catch (error) {
+    console.error("Activate Admin error:", error.message);
+    return res.status(500).json({ message: "Imeshindikana ku-activate Admin." });
+  }
+});
+
+// OWNER ONLY: Soft-delete another Admin
+app.delete("/api/admins/:id", requireRole("admin"), requireOwner, async (req, res) => {
+  try {
+    const targetId = Number(req.params.id);
+
+    if (!Number.isSafeInteger(targetId) || targetId <= 0 || targetId === Number(req.user.id)) {
+      return res.status(400).json({ message: "Admin ID si sahihi au huwezi kujifuta." });
+    }
+
+    const [result] = await db.query(
+      `UPDATE users
+       SET is_active = 0, is_deleted = 1
+       WHERE id = ? AND role = 'admin' AND is_owner = 0 AND is_deleted = 0`,
+      [targetId]
+    );
+
+    if (!result.affectedRows) {
+      return res.status(404).json({ message: "Admin hajapatikana au hawezi kufutwa." });
+    }
+
+    await db.query(
+      "UPDATE admin_login_otps SET consumed_at = UTC_TIMESTAMP() WHERE user_id = ? AND consumed_at IS NULL",
+      [targetId]
+    );
+
+    return res.json({ message: "Admin ameondolewa kwenye matumizi." });
+  } catch (error) {
+    console.error("Delete Admin error:", error.message);
+    return res.status(500).json({ message: "Imeshindikana kufuta Admin." });
   }
 });
 
@@ -501,25 +895,274 @@ app.post("/api/login", async (req, res) => {
       });
     }
 
-    res.json({
-      message: "Login successful",
-      token: signToken({ id: user.id, role: user.role, email: user.email }),
-      user: {
-        id: user.id,
-        full_name: user.full_name,
-        email: user.email,
-        phone: user.phone,
-        address: user.address,
-        avatar: user.avatar,
-        role: user.role
+    if (user.role === "admin" && Number(user.is_active) !== 1) {
+      return res.status(403).json({
+        message: "Akaunti yako ya Admin imesimamishwa. Wasiliana na Owner Admin."
+      });
+    }
+
+    const publicUser = {
+      id: user.id,
+      full_name: user.full_name,
+      email: user.email,
+      phone: user.phone,
+      address: user.address,
+      avatar: user.avatar,
+      role: user.role,
+      is_owner: Number(user.is_owner) === 1
+    };
+
+    if (user.role === "admin") {
+      if (!user.email || !/^\S+@\S+\.\S+$/.test(user.email)) {
+        return res.status(400).json({
+          message: "Admin account needs a valid email address"
+        });
       }
+
+      const challenge = await sendAdminLoginOtp(user);
+
+      return res.json({
+        message: "Verification code sent to your email",
+        requiresOtp: true,
+        challengeId: challenge.challengeId,
+        emailHint: challenge.emailHint,
+        user: publicUser
+      });
+    }
+
+    return res.json({
+      message: "Login successful",
+      token: signToken({
+        id: user.id,
+        role: user.role,
+        email: user.email
+      }),
+      user: publicUser
     });
 
   } catch (error) {
     console.error("Login error:", error.message);
 
-    res.status(500).json({
+    if (error.message === "OTP_COOLDOWN") {
+      return res.status(429).json({
+        message: "Please wait 30 seconds before requesting another code."
+      });
+    }
+
+    if (error.message === "OTP_LIMIT_REACHED") {
+      return res.status(429).json({
+        message: "You have reached the OTP limit. Please try again after 15 minutes."
+      });
+    }
+
+    if (error.message === "OTP_LIMIT_STATE_MISSING") {
+      return res.status(503).json({
+        message: "OTP service temporarily unavailable. Please try again."
+      });
+    }
+
+    return res.status(500).json({
       message: "Login failed"
+    });
+  }
+});
+
+
+// VERIFY ADMIN LOGIN OTP
+app.post("/api/admin/verify-otp", async (req, res) => {
+  const challengeId = typeof req.body?.challengeId === "string"
+    ? req.body.challengeId
+    : "";
+  const otp = typeof req.body?.otp === "string"
+    ? req.body.otp
+    : "";
+
+  if (
+    !/^[0-9a-f-]{36}$/i.test(challengeId) ||
+    !/^\d{6}$/.test(otp)
+  ) {
+    return res.status(400).json({
+      message: "Verification code is invalid or expired"
+    });
+  }
+
+  let connection;
+
+  try {
+    connection = await db.getConnection();
+    await connection.beginTransaction();
+
+    const [rows] = await connection.query(
+      `SELECT o.challenge_id, o.user_id, o.otp_hash,
+              o.attempts, o.consumed_at, o.expires_at,
+              u.id, u.full_name, u.email, u.phone,
+              u.address, u.avatar, u.role, u.is_owner
+       FROM admin_login_otps o
+       JOIN users u ON u.id = o.user_id
+       WHERE o.challenge_id = ?
+         AND o.expires_at > UTC_TIMESTAMP()
+         AND u.is_active = 1
+       LIMIT 1
+       FOR UPDATE`,
+      [challengeId]
+    );
+
+    const record = rows[0];
+
+    if (
+      !record ||
+      record.role !== "admin" ||
+      record.consumed_at ||
+      record.attempts >= 5
+    ) {
+      await connection.rollback();
+      return res.status(401).json({
+        message: "Verification code is invalid or expired"
+      });
+    }
+
+    const submittedHash = crypto
+      .createHash("sha256")
+      .update(`${challengeId}:${otp}`)
+      .digest("hex");
+
+    const expected = Buffer.from(record.otp_hash, "hex");
+    const actual = Buffer.from(submittedHash, "hex");
+
+    if (
+      expected.length !== actual.length ||
+      !crypto.timingSafeEqual(expected, actual)
+    ) {
+      await connection.query(
+        `UPDATE admin_login_otps
+         SET attempts = attempts + 1
+         WHERE challenge_id = ?`,
+        [challengeId]
+      );
+
+      await connection.commit();
+
+      return res.status(401).json({
+        message: "Verification code is invalid or expired"
+      });
+    }
+
+    const [consumeResult] = await connection.query(
+      `UPDATE admin_login_otps
+       SET consumed_at = UTC_TIMESTAMP()
+       WHERE challenge_id = ?
+         AND consumed_at IS NULL
+         AND attempts < 5
+         AND expires_at > UTC_TIMESTAMP()`,
+      [challengeId]
+    );
+
+    if (consumeResult.affectedRows !== 1) {
+      await connection.rollback();
+      return res.status(401).json({
+        message: "Verification code is invalid or expired"
+      });
+    }
+
+    await connection.commit();
+
+    const user = {
+      id: record.id,
+      full_name: record.full_name,
+      email: record.email,
+      phone: record.phone,
+      address: record.address,
+      avatar: record.avatar,
+      role: record.role,
+      is_owner: Number(record.is_owner) === 1
+    };
+
+    return res.json({
+      message: "Login successful",
+      token: signToken({
+        id: user.id,
+        role: user.role,
+        email: user.email
+      }),
+      user
+    });
+
+  } catch (error) {
+    if (connection) {
+      try {
+        await connection.rollback();
+      } catch {}
+    }
+
+    console.error("Admin OTP verification error:", error.message);
+
+    return res.status(500).json({
+      message: "Unable to verify login code"
+    });
+
+  } finally {
+    connection?.release();
+  }
+});
+
+// RESEND ADMIN LOGIN OTP
+app.post("/api/admin/resend-otp", async (req, res) => {
+  const challengeId = typeof req.body?.challengeId === "string"
+    ? req.body.challengeId
+    : "";
+
+  if (!/^[0-9a-f-]{36}$/i.test(challengeId)) {
+    return res.status(400).json({
+      message: "Invalid verification request"
+    });
+  }
+
+  try {
+    const [rows] = await db.query(
+      `SELECT u.id, u.full_name, u.email, u.role
+       FROM admin_login_otps o
+       JOIN users u ON u.id = o.user_id
+       WHERE o.challenge_id = ?
+         AND o.consumed_at IS NULL
+         AND o.expires_at > UTC_TIMESTAMP()
+         AND o.attempts < 5
+         AND u.role = 'admin'
+         AND u.is_active = 1
+       LIMIT 1`,
+      [challengeId]
+    );
+
+    if (!rows.length) {
+      return res.status(401).json({
+        message: "Verification session is invalid or expired. Please login again."
+      });
+    }
+
+    const challenge = await sendAdminLoginOtp(rows[0]);
+
+    return res.json({
+      message: "A new verification code has been sent.",
+      requiresOtp: true,
+      challengeId: challenge.challengeId,
+      emailHint: challenge.emailHint
+    });
+  } catch (error) {
+    console.error("Admin OTP resend error:", error.message);
+
+    if (error.message === "OTP_COOLDOWN") {
+      return res.status(429).json({
+        message: "Please wait 30 seconds before requesting another code."
+      });
+    }
+
+    if (error.message === "OTP_LIMIT_REACHED") {
+      return res.status(429).json({
+        message: "You have reached the OTP limit. Please try again after 15 minutes."
+      });
+    }
+
+    return res.status(500).json({
+      message: "Unable to resend verification code"
     });
   }
 });

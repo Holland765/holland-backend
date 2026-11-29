@@ -24,7 +24,8 @@
     "dotenv": "^16.4.7",
     "express": "^4.21.2",
     "mysql2": "^3.24.4",
-    "nodemailer": "^10.0.15"
+    "nodemailer": "^10.0.15",
+    "resend": "^6.41.0"
   },
   "allowScripts": {
     "bcrypt@6.0.0": true
