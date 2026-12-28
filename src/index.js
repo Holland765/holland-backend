@@ -3,8 +3,7 @@ import cors from "cors";
 import db from "./db.js";
 import bcrypt from "bcrypt";
 import crypto from "crypto";
-import { Resend } from "resend";
-import nodemailer from "nodemailer";
+import { sendEmail } from "./email.js";
 import orderRoutes from "./routes/orderRoutes.js";
 import { seedMenu } from "./data/seedMenu.js";
 
@@ -57,10 +56,6 @@ const verifyToken = (token) => {
   }
 };
 
-
-const resend = process.env.RESEND_API_KEY
-  ? new Resend(process.env.RESEND_API_KEY)
-  : null;
 
 const maskEmail = (email) => {
   const [name, domain] = email.split("@");
@@ -143,10 +138,6 @@ const reserveAdminOtpSend = async (userId) => {
 };
 
 const sendAdminLoginOtp = async (user) => {
-  if (!resend || !process.env.RESEND_FROM) {
-    throw new Error("Admin login email is not configured");
-  }
-
   // Enforce cooldown and send limits before generating a new code.
   await reserveAdminOtpSend(user.id);
 
@@ -170,10 +161,10 @@ const sendAdminLoginOtp = async (user) => {
   );
 
   try {
-    const result = await resend.emails.send({
-      from: process.env.RESEND_FROM,
+    await sendEmail({
       to: user.email,
       subject: "Holland Restaurant - Admin Login Verification",
+      text: `Your Holland Restaurant verification code is ${otp}. It expires in 5 minutes.`,
       html: `
         <div style="font-family:Arial,sans-serif;max-width:520px;margin:auto;padding:28px;background:#0f172a;color:#fff;border-radius:16px">
           <h2 style="color:#60a5fa">Admin Login Verification</h2>
@@ -186,9 +177,6 @@ const sendAdminLoginOtp = async (user) => {
       `
     });
 
-    if (result?.error) {
-      throw new Error(result.error.message || "Email delivery failed");
-    }
   } catch (error) {
     await db.query(
       "DELETE FROM admin_login_otps WHERE challenge_id = ?",
@@ -216,13 +204,13 @@ const requireRole = (...roles) => async (req, res, next) => {
     }
 
     const [users] = await db.query(
-      "SELECT id, full_name, email, role, is_owner, is_active FROM users WHERE id = ? LIMIT 1",
+      "SELECT id, full_name, email, role, is_owner, is_active, is_deleted FROM users WHERE id = ? LIMIT 1",
       [payload.id]
     );
 
     const user = users[0];
 
-    if (!user || !roles.includes(user.role)) {
+    if (!user || Number(user.is_deleted) === 1 || !roles.includes(user.role)) {
       return res.status(403).json({
         message: "Huruhusiwi kufanya kitendo hiki",
       });
@@ -362,6 +350,25 @@ const ensureSchema = async () => {
       UNIQUE KEY uq_orders_payment_reference (payment_reference)
     )
   `);
+  for (const [column, length] of [["payment_method", 255], ["payment_status", 50]]) {
+    const [columns] = await db.query(
+      `SELECT DATA_TYPE, CHARACTER_MAXIMUM_LENGTH
+       FROM information_schema.COLUMNS
+       WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'orders' AND COLUMN_NAME = ?`,
+      [column]
+    );
+    const existingColumn = columns[0];
+
+    if (
+      existingColumn &&
+      (existingColumn.DATA_TYPE !== "varchar" ||
+        Number(existingColumn.CHARACTER_MAXIMUM_LENGTH) < length)
+    ) {
+      await db.query(
+        `ALTER TABLE orders MODIFY COLUMN ${column} VARCHAR(${length}) NOT NULL`
+      );
+    }
+  }
   if (!(await hasColumn("orders", "payment_reference"))) {
     await db.query("ALTER TABLE orders ADD COLUMN payment_reference VARCHAR(100) NULL");
   }
@@ -511,7 +518,7 @@ app.get("/api/admins", requireRole("admin"), requireOwner, async (req, res) => {
     const [admins] = await db.query(
       `SELECT id, full_name, email, phone, role, is_owner, is_active, is_deleted, created_at
        FROM users
-       WHERE role = 'admin'
+       WHERE role = 'admin' AND is_deleted = 0
        ORDER BY is_owner DESC, created_at DESC`
     );
 
@@ -584,8 +591,10 @@ app.put("/api/admins/:id/activate", requireRole("admin"), requireOwner, async (r
   }
 });
 
-// OWNER ONLY: Soft-delete another Admin
+// OWNER ONLY: Permanently delete another Admin
 app.delete("/api/admins/:id", requireRole("admin"), requireOwner, async (req, res) => {
+  let connection;
+
   try {
     const targetId = Number(req.params.id);
 
@@ -593,26 +602,43 @@ app.delete("/api/admins/:id", requireRole("admin"), requireOwner, async (req, re
       return res.status(400).json({ message: "Admin ID si sahihi au huwezi kujifuta." });
     }
 
-    const [result] = await db.query(
-      `UPDATE users
-       SET is_active = 0, is_deleted = 1
-       WHERE id = ? AND role = 'admin' AND is_owner = 0 AND is_deleted = 0`,
+    connection = await db.getConnection();
+    await connection.beginTransaction();
+
+    const [admins] = await connection.query(
+      `SELECT id FROM users
+       WHERE id = ? AND role = 'admin' AND is_owner = 0 AND is_deleted = 0
+       LIMIT 1 FOR UPDATE`,
       [targetId]
     );
 
-    if (!result.affectedRows) {
+    if (!admins.length) {
+      await connection.rollback();
       return res.status(404).json({ message: "Admin hajapatikana au hawezi kufutwa." });
     }
 
-    await db.query(
-      "UPDATE admin_login_otps SET consumed_at = UTC_TIMESTAMP() WHERE user_id = ? AND consumed_at IS NULL",
+    await connection.query("DELETE FROM admin_login_otps WHERE user_id = ?", [targetId]);
+    await connection.query("DELETE FROM admin_login_otp_limits WHERE user_id = ?", [targetId]);
+    await connection.query("DELETE FROM password_reset_tokens WHERE user_id = ?", [targetId]);
+    await connection.query(
+      "DELETE FROM users WHERE id = ? AND role = 'admin' AND is_owner = 0",
       [targetId]
     );
+    await connection.commit();
 
-    return res.json({ message: "Admin ameondolewa kwenye matumizi." });
+    return res.json({ message: "Admin amefutwa kabisa." });
   } catch (error) {
+    if (connection) {
+      try {
+        await connection.rollback();
+      } catch (rollbackError) {
+        console.error("Delete Admin rollback error:", rollbackError.message);
+      }
+    }
     console.error("Delete Admin error:", error.message);
     return res.status(500).json({ message: "Imeshindikana kufuta Admin." });
+  } finally {
+    connection?.release();
   }
 });
 
@@ -872,7 +898,7 @@ app.post("/api/login", async (req, res) => {
     }
 
     const [users] = await db.query(
-      "SELECT * FROM users WHERE email = ? OR phone = ? LIMIT 1",
+      "SELECT * FROM users WHERE (email = ? OR phone = ?) AND is_deleted = 0 LIMIT 1",
       [email.toLowerCase(), email]
     );
 
@@ -1002,6 +1028,7 @@ app.post("/api/admin/verify-otp", async (req, res) => {
        WHERE o.challenge_id = ?
          AND o.expires_at > UTC_TIMESTAMP()
          AND u.is_active = 1
+         AND u.is_deleted = 0
        LIMIT 1
        FOR UPDATE`,
       [challengeId]
@@ -1128,6 +1155,7 @@ app.post("/api/admin/resend-otp", async (req, res) => {
          AND o.attempts < 5
          AND u.role = 'admin'
          AND u.is_active = 1
+         AND u.is_deleted = 0
        LIMIT 1`,
       [challengeId]
     );
@@ -1168,13 +1196,6 @@ app.post("/api/admin/resend-otp", async (req, res) => {
 });
 
 app.post("/api/password/forgot", async (req, res) => {
-  const { SMTP_HOST, SMTP_USER, SMTP_PASSWORD, SMTP_FROM } = process.env;
-  if (!SMTP_HOST || !SMTP_USER || !SMTP_PASSWORD || !SMTP_FROM) {
-    return res.status(503).json({
-      message: "Password reset email is not configured on the server"
-    });
-  }
-
   const email = typeof req.body?.email === "string"
     ? req.body.email.trim().toLowerCase()
     : "";
@@ -1184,7 +1205,7 @@ app.post("/api/password/forgot", async (req, res) => {
 
   try {
     const [users] = await db.query(
-      "SELECT id FROM users WHERE email = ? LIMIT 1",
+      "SELECT id FROM users WHERE email = ? AND is_deleted = 0 LIMIT 1",
       [email]
     );
 
@@ -1206,14 +1227,7 @@ app.post("/api/password/forgot", async (req, res) => {
       );
 
       try {
-        const transporter = nodemailer.createTransport({
-          host: SMTP_HOST,
-          port: Number(process.env.SMTP_PORT || 587),
-          secure: Number(process.env.SMTP_PORT) === 465,
-          auth: { user: SMTP_USER, pass: SMTP_PASSWORD },
-        });
-        await transporter.sendMail({
-          from: SMTP_FROM,
+        await sendEmail({
           to: email,
           subject: "Reset your Holland Restaurant password",
           text: `Use this link within one hour to reset your password: ${resetUrl}`,

@@ -1,6 +1,6 @@
 import crypto from "crypto";
-import { Resend } from "resend";
 import db from "../db.js";
+import { sendEmail } from "../email.js";
 
 const normalizeOrder = (row) => {
   const createdAt = new Date(row.created_at);
@@ -41,15 +41,8 @@ const orderSelect = `
 `;
 
 const sendOrderNotificationEmail = async (orderData) => {
-  const { RESEND_API_KEY, RESEND_FROM, FRONTEND_URL } = process.env;
-
-  if (!RESEND_API_KEY || !RESEND_FROM) {
-    console.warn("Order email skipped: Resend configuration is incomplete.");
-    return;
-  }
-
   const [admins] = await db.query(
-    "SELECT email FROM users WHERE role = 'admin' AND email IS NOT NULL AND email <> ''"
+    "SELECT email FROM users WHERE role = 'admin' AND is_active = 1 AND is_deleted = 0 AND email IS NOT NULL AND email <> ''"
   );
 
   const recipients = admins.map((admin) => admin.email.trim()).filter(Boolean);
@@ -70,12 +63,10 @@ const sendOrderNotificationEmail = async (orderData) => {
       "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
     })[char]);
 
-  const orderUrl = new URL(FRONTEND_URL || "http://localhost:5173");
+  const orderUrl = new URL(process.env.FRONTEND_URL || "http://localhost:5173");
   orderUrl.searchParams.set("orderCode", orderData.orderCode);
 
-  const resend = new Resend(RESEND_API_KEY);
-  const { data, error } = await resend.emails.send({
-    from: RESEND_FROM,
+  const result = await sendEmail({
     to: recipients,
     subject: `New Holland Restaurant order: ${orderData.orderCode}`,
     text: `New order received.\nOrder: ${orderData.orderCode}\nCustomer: ${orderData.customerName}\nPhone: ${orderData.customerPhone}\nAddress: ${orderData.customerAddress}\nPayment: ${orderData.paymentMethod} (${orderData.paymentStatus})\nTotal: ${Number(orderData.total).toLocaleString("en-US")} TZS\n\nItems:\n${itemList}\n\nReview: ${orderUrl.toString()}`,
@@ -97,9 +88,7 @@ const sendOrderNotificationEmail = async (orderData) => {
       </div>
     `,
   });
-
-  if (error) throw new Error(error.message);
-  console.log("New order email sent to Admin recipients:", data?.id);
+  console.log("New order email sent to Admin recipients:", result?.id);
 };
 
 export const getOrders = async (req, res) => {
@@ -214,7 +203,7 @@ export const createOrder = async (req, res) => {
       return res.status(401).json({ message: "Akaunti haijapatikana" });
     }
 
-    const method = String(paymentMethod || "");
+    const method = String(paymentMethod || "").trim();
     const manualMobileMoneyMethods = [
       "Tigo Pesa (Manual)",
       "M-Pesa (Manual)",
@@ -471,24 +460,19 @@ export const assignOrder = async (req, res) => {
     const assignedOrder = normalizeOrder(updated[0]);
 
     try {
-      const { RESEND_API_KEY, RESEND_FROM, FRONTEND_URL } = process.env;
-
-      if (RESEND_API_KEY && RESEND_FROM && staff[0].email) {
-        const resend = new Resend(RESEND_API_KEY);
-        const orderUrl = new URL(FRONTEND_URL || "http://localhost:5173");
+      if (staff[0].email) {
+        const orderUrl = new URL(process.env.FRONTEND_URL || "http://localhost:5173");
         orderUrl.searchParams.set("orderCode", assignedOrder.id);
 
-        const { data, error } = await resend.emails.send({
-          from: RESEND_FROM,
+        const result = await sendEmail({
           to: [staff[0].email],
           subject: `New delivery assignment: ${assignedOrder.id}`,
           text: `Hello ${staff[0].full_name},\\n\\nAn order has been assigned to you.\\nOrder: ${assignedOrder.id}\\nCustomer: ${assignedOrder.customerName}\\nPhone: ${assignedOrder.customerPhone}\\nAddress: ${assignedOrder.customerAddress}\\nTotal: ${assignedOrder.total} TZS\\n\\nOpen the system: ${orderUrl.toString()}`,
         });
 
-        if (error) throw new Error(error.message);
-        console.log("Delivery assignment email sent:", data?.id);
+        console.log("Delivery assignment email sent:", result?.id);
       } else {
-        console.warn("Delivery email skipped: Resend configuration or staff email is missing.");
+        console.warn("Delivery email skipped: Staff email is missing.");
       }
     } catch (emailError) {
       console.error("Error sending delivery assignment email:", emailError.message);
